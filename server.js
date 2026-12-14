@@ -1403,8 +1403,15 @@ app.post('/api/import', (req, res) => {
 // ========================
 // Save PDF to local folder
 // ========================
-const INVOICES_DIR = path.join(ROOT_DIR, 'Saved Invoices');
-if (!fs.existsSync(INVOICES_DIR)) fs.mkdirSync(INVOICES_DIR, { recursive: true });
+// On Vercel the deploy FS is read-only — keep PDFs under DATA_DIR (/tmp/…).
+const INVOICES_DIR = path.join(DATA_DIR, 'Saved Invoices');
+function ensureInvoicesDir() {
+  try {
+    if (!fs.existsSync(INVOICES_DIR)) fs.mkdirSync(INVOICES_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('[invoices-dir]', err.message);
+  }
+}
 
 app.post('/api/save-pdf', express.raw({ type: 'application/pdf', limit: '20mb' }), (req, res) => {
   try {
@@ -1420,6 +1427,7 @@ app.post('/api/save-pdf', express.raw({ type: 'application/pdf', limit: '20mb' }
     let safeName = safePathSegment(rawName, `invoice-${Date.now()}.pdf`);
     if (!safeName.toLowerCase().endsWith('.pdf')) safeName += '.pdf';
 
+    ensureInvoicesDir();
     const folderPath = path.join(INVOICES_DIR, safeClient, safeMonth);
     const filePath = path.join(folderPath, safeName);
     if (!isPathInside(filePath, INVOICES_DIR)) return errRes(res, 400, 'invalid-path');
@@ -1550,12 +1558,18 @@ app.post('/api/saved-pdf/cancel-mark', express.json(), async (req, res) => {
 // ========================
 // Move saved PDF to Trash
 // ========================
-const TRASH_DIR = path.join(ROOT_DIR, 'Trash');
-
-if (!fs.existsSync(TRASH_DIR)) fs.mkdirSync(TRASH_DIR, { recursive: true });
+const TRASH_DIR = path.join(DATA_DIR, 'Trash');
+function ensureTrashDir() {
+  try {
+    if (!fs.existsSync(TRASH_DIR)) fs.mkdirSync(TRASH_DIR, { recursive: true });
+  } catch (err) {
+    console.warn('[trash-dir]', err.message);
+  }
+}
 
 app.post('/api/trash-pdf', express.json(), (req, res) => {
   try {
+    ensureTrashDir();
     const { fileName, clientName } = req.body;
     if (!fileName) return errRes(res, 400, 'bad-request');
 
