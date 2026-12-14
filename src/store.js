@@ -206,15 +206,20 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
-/** Load all collections into memory so sync handlers keep working. */
+/** Connect + best-effort cache warm so sync Express handlers keep working. */
 export async function warmStore() {
   if (!config.useDatabase) return;
   const prisma = await getPrismaAsync();
-  try {
-    await withTimeout(prisma.$connect(), 4000, 'Database connect');
-    const rows = await withTimeout(prisma.record.findMany(), 6000, 'Database load');
-    for (const dir of DIRS) dirCache[dir] = { at: Date.now(), value: [] };
+  await withTimeout(prisma.$connect(), 4000, 'Database connect');
 
+  // Always seed empty collection caches so handlers never see a "cold" throw.
+  for (const dir of DIRS) {
+    if (!dirCache[dir]) dirCache[dir] = { at: Date.now(), value: [] };
+  }
+
+  try {
+    const rows = await withTimeout(prisma.record.findMany(), 5000, 'Database load');
+    for (const dir of DIRS) dirCache[dir] = { at: Date.now(), value: [] };
     for (const row of rows) {
       if (DIRS.includes(row.collection)) {
         dirCache[row.collection].value.push(row.data);
@@ -223,12 +228,9 @@ export async function warmStore() {
       }
     }
   } catch (err) {
-    try {
-      await prisma.$disconnect();
-    } catch {
-      /* ignore */
-    }
-    throw err;
+    // App must still boot on Vercel Hobby (10s limit) even if the full
+    // hydrate is slow — handlers will see empty collections until retry.
+    console.warn('[warmStore] continuing with empty cache:', err?.message || err);
   }
 }
 
