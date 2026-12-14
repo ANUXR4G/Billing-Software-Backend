@@ -210,16 +210,25 @@ function withTimeout(promise, ms, label) {
 export async function warmStore() {
   if (!config.useDatabase) return;
   const prisma = await getPrismaAsync();
-  await withTimeout(prisma.$connect(), 5000, 'Database connect');
-  const rows = await withTimeout(prisma.record.findMany(), 8000, 'Database load');
-  for (const dir of DIRS) dirCache[dir] = { at: Date.now(), value: [] };
+  try {
+    await withTimeout(prisma.$connect(), 4000, 'Database connect');
+    const rows = await withTimeout(prisma.record.findMany(), 6000, 'Database load');
+    for (const dir of DIRS) dirCache[dir] = { at: Date.now(), value: [] };
 
-  for (const row of rows) {
-    if (DIRS.includes(row.collection)) {
-      dirCache[row.collection].value.push(row.data);
-    } else {
-      dirCache[`${row.collection}:${row.id}`] = { at: Date.now(), value: row.data };
+    for (const row of rows) {
+      if (DIRS.includes(row.collection)) {
+        dirCache[row.collection].value.push(row.data);
+      } else {
+        dirCache[`${row.collection}:${row.id}`] = { at: Date.now(), value: row.data };
+      }
     }
+  } catch (err) {
+    try {
+      await prisma.$disconnect();
+    } catch {
+      /* ignore */
+    }
+    throw err;
   }
 }
 

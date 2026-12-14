@@ -11,10 +11,16 @@
     "api/ping.js": {
       "maxDuration": 10,
       "memory": 256
+    },
+    "api/dbcheck.js": {
+      "maxDuration": 15,
+      "memory": 512,
+      "includeFiles": "prisma/**"
     }
   },
   "rewrites": [
     { "source": "/ping", "destination": "/api/ping" },
+    { "source": "/dbcheck", "destination": "/api/dbcheck" },
     { "source": "/(.*)", "destination": "/api/index" }
   ]
 }
