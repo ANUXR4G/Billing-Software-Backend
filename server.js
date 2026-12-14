@@ -1,66 +1,58 @@
 import express from 'express';
-// v1.10.0 — `cors` package no longer imported. The CORS-lockdown
-// middleware below is intentionally custom + strict (localhost only)
-// where `cors()` echoed `*` for every origin.
 import fs from 'fs';
 import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
-// v1.10.31 — Data-F3.1: share computeInvoiceTotals with the client so
-// server-generated recurring invoices honour UTGST, cess, RCM, TDS/TCS,
-// discount modes (percent / unit / with-tax), tax-inclusive back-calc,
-// invoice-level discount, and round-off. Previously the recurring auto-fire
-// re-implemented totals inline and silently reintroduced every bug the
-// v1.10.1 extraction fixed. Same source of truth now.
 import { templateTotals, clientYearToDate, nextCounterValue, startFor, numberSeriesFor, counterKeyFor, formatDocNumber, businessKeyOf, getFinancialYearLabel, INVOICE_TYPES } from './utils.js';
+import { config } from './src/config.js';
+import {
+  DIRS,
+  ensureDataDirs,
+  safeFileName,
+  invalidateCache,
+  readAllFromDir,
+  readJSON,
+  writeJSON,
+  deleteFile,
+  warmStore,
+  flushStore,
+  writeFileAtomic,
+} from './src/store.js';
+import { disconnectDb } from './src/db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// Monorepo layout: backend/ sits next to the shared data/ folder at repo root.
-const ROOT_DIR = path.resolve(__dirname, '..');
-const DATA_DIR = path.join(ROOT_DIR, 'data');
+const ROOT_DIR = config.repoRoot;
+const DATA_DIR = config.dataDir;
+const DEFAULT_PORT = config.defaultPort;
+const PORT_FILE = config.portFile;
+const STARTING_PORT = config.port;
+const MAX_PORT_SCAN = 50;
 
-// Port choice — we deliberately default to a high, unusual number rather than
-// the conventional 3001. The 3000-range is heavily used by every other Node /
-// Vite / React / Express app, dev servers, Grafana, etc., which means every
-// other install would land on 3002 / 3003 / etc. and the user would be left
-// guessing which URL is "theirs". 47371 is in IANA's unassigned range
-// (between registered 1024-49151 and dynamic 49152-65535) and isn't claimed
-// by any common software we could find. The persisted `data/port.txt` always
-// wins over this default — so a single user who genuinely needs 47371 for
-// something else can edit that file and we'll respect it forever.
-const DEFAULT_PORT = 47371;
-const PORT_FILE = path.join(DATA_DIR, 'port.txt');
-
-// Read the persisted port (if any) — written once on first successful start
-// and every time we get bumped off our preferred port by EADDRINUSE.
-const persistedPort = (() => {
-  try {
-    if (!fs.existsSync(PORT_FILE)) return null;
-    const n = parseInt(fs.readFileSync(PORT_FILE, 'utf-8').trim(), 10);
-    return (isFinite(n) && n >= 1024 && n <= 65535) ? n : null;
-  } catch { return null; }
-})();
-const STARTING_PORT = persistedPort || DEFAULT_PORT;
-const MAX_PORT_SCAN = 50; // 47371 → 47420 is enough headroom for any conceivable collision
+ensureDataDirs();
 
 const app = express();
 
-// v1.10.0 — CORS lockdown. Previously `app.use(cors())` echoed
-// Access-Control-Allow-Origin: *, which meant any site the user visited
-// could `fetch('http://localhost:47371/api/bills')` and read/wipe all
-// data. This is a local desktop-style app: legitimate callers either
-// have no Origin header (same-page fetch from our own served HTML,
-// browsers' XHR to localhost from about:blank tools, curl) or an
-// Origin pointing at http://localhost:<port>. Everything else is
-// rejected. The Vite dev server proxies /api → us so its origin is
-// also localhost.
+// Flush Postgres write-through queue after each response when DATABASE_URL is set.
+app.use((req, res, next) => {
+  if (!config.useDatabase) return next();
+  const end = res.end.bind(res);
+  res.end = (chunk, encoding, cb) => {
+    flushStore()
+      .catch((err) => console.error('[store] flush failed', err))
+      .finally(() => end(chunk, encoding, cb));
+  };
+  next();
+});
+
+// CORS: localhost always; plus CORS_ORIGINS from .env for deployed frontends.
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   const allow =
     !origin ||
     /^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
     /^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(origin) ||
-    /^https?:\/\/\[::1\](:\d+)?$/i.test(origin);
+    /^https?:\/\/\[::1\](:\d+)?$/i.test(origin) ||
+    config.corsOrigins.includes(origin);
   if (!allow) {
     return res.status(403).json({ error: 'Cross-origin request refused' });
   }
@@ -90,18 +82,6 @@ app.use((req, res, next) => {
   if (req.path === LOCAL_PREFS_ROUTE) return next();
   return (req.path === IMPORT_ROUTE ? importBody : jsonBody)(req, res, next);
 });
-
-// Ensure data directory and sub-directories exist
-const DIRS = ['bills', 'clients', 'templates', 'products', 'expenses', 'recurring', 'receipts', 'profiles', 'purchases', 'notes', 'users'];
-for (const dir of DIRS) {
-  const dirPath = path.join(DATA_DIR, dir);
-  if (!fs.existsSync(dirPath)) fs.mkdirSync(dirPath, { recursive: true });
-}
-
-// Helper: safe filename from ID (replace slashes, etc.)
-function safeFileName(id) {
-  return String(id).replace(/[/\\:*?"<>|]/g, '_');
-}
 
 // v1.10.0 — Path-traversal-safe user-string → single path segment.
 // Strips path separators, drive letters, and every `..` occurrence
@@ -156,71 +136,7 @@ function errRes(res, status, code, err) {
   return res.status(status).json({ error: MESSAGES[code] || code, code });
 }
 
-// v1.10.0 — Atomic file write. Writes to `<file>.tmp` then renames
-// over the target so a mid-write crash / power loss cannot leave a
-// truncated file on disk. Critical for META_PATH which stores the
-// invoice counter — a truncated meta.json read back as `{}` reissues
-// invoice numbers from zero.
-function writeFileAtomic(filePath, contents) {
-  const tmp = filePath + '.tmp';
-  fs.writeFileSync(tmp, contents, 'utf-8');
-  fs.renameSync(tmp, filePath);
-}
-
-// Errors log path — declared here so errRes() can find it. The actual
-// file is created lazily; ERRORS_LOG constant below still points here.
 const ERRORS_LOG = path.join(DATA_DIR, 'errors.log');
-
-// In-memory cache for directory reads — invalidated on write/delete.
-// v1.10.6 — audit L12: added a 5s TTL. Users are documented as being
-// able to hand-edit JSON files in data/*; prior code never noticed
-// external edits until a POST/DELETE happened to invalidate. Now: any
-// cached entry older than 5 seconds is treated as stale and re-read.
-const dirCache = {};
-const DIR_CACHE_TTL_MS = 5000;
-function invalidateCache(dir) { delete dirCache[dir]; }
-
-// Helper: read all JSON files from a directory (cached, 5s TTL)
-function readAllFromDir(dir) {
-  const entry = dirCache[dir];
-  if (entry && (Date.now() - entry.at) < DIR_CACHE_TTL_MS) return entry.value;
-  const dirPath = path.join(DATA_DIR, dir);
-  if (!fs.existsSync(dirPath)) return [];
-  const results = fs.readdirSync(dirPath)
-    .filter(f => f.endsWith('.json'))
-    .map(f => {
-      try { return JSON.parse(fs.readFileSync(path.join(dirPath, f), 'utf-8')); }
-      catch { return null; }
-    })
-    .filter(Boolean);
-  dirCache[dir] = { at: Date.now(), value: results };
-  return results;
-}
-
-// Helper: read a single JSON file
-function readJSON(filePath, fallback = null) {
-  try {
-    if (fs.existsSync(filePath)) return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-  } catch { /* ignore */ }
-  return fallback;
-}
-
-// Helper: write JSON file (with cache invalidation). v1.10.0 — writes
-// atomically via temp+rename so a crash mid-write can't leave a
-// truncated meta.json that resets the invoice counter.
-function writeJSON(filePath, data) {
-  writeFileAtomic(filePath, JSON.stringify(data, null, 2));
-  // Invalidate cache for the parent directory
-  const parentDir = path.basename(path.dirname(filePath));
-  if (DIRS.includes(parentDir)) invalidateCache(parentDir);
-}
-
-// Helper: delete file (with cache invalidation)
-function deleteFile(filePath) {
-  if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-  const parentDir = path.basename(path.dirname(filePath));
-  if (DIRS.includes(parentDir)) invalidateCache(parentDir);
-}
 
 // ========================
 // INVOICE LEDGER
@@ -2624,6 +2540,7 @@ app.get('/api/health', (req, res) => {
     version: process.env.npm_package_version || 'unknown',
     uptimeSec: Math.round(process.uptime()),
     pid: process.pid,
+    storage: config.useDatabase ? 'postgres' : 'json',
     hasRecentErrors: !!errorsTail.trim(),
     errorsTail,
   });
@@ -2703,35 +2620,32 @@ process.on('unhandledRejection', (err) => logFatal(err, 'unhandledRejection'));
 // catch-all was swallowing every request to it and returning "No such
 // endpoint". Moved above the catch-all in v1.10.0. See earlier in file.
 
-// Try ports starting from STARTING_PORT (persisted preference) until one is available.
-// Bound to 127.0.0.1 explicitly so the server can NEVER be reached from the LAN —
-// every byte stays on the user's machine, which the privacy promise depends on.
+// Bind host from env (default 0.0.0.0 for deployable API; set HOST=127.0.0.1 for local-only).
 let activeServer = null;
 function startServer(port) {
-  const server = app.listen(port, '127.0.0.1', () => {
+  const host = config.host || '0.0.0.0';
+  const server = app.listen(port, host, () => {
     activeServer = server;
-    // Persist the chosen port — the .bat launcher reads this for the browser URL.
-    // Writing on EVERY successful boot means: if our preferred 47371 was busy and
-    // we landed on 47372 instead, next launch tries 47372 first (cuts collision
-    // scans in half on repeated reboots of whatever was holding 47371).
-    try { fs.writeFileSync(PORT_FILE, String(port), 'utf-8'); } catch { /* ignore */ }
-    console.log(`\n  Free GST Billing Software running at http://localhost:${port}`);
-    console.log(`  Data stored in: ${DATA_DIR}\n`);
+    if (!config.useDatabase) {
+      try {
+        fs.writeFileSync(PORT_FILE, String(port), 'utf-8');
+      } catch {
+        /* ignore */
+      }
+    }
+    const mode = config.useDatabase ? 'postgres' : 'json-files';
+    console.log(`\n  Billing API listening on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
+    console.log(`  Storage: ${mode}${config.useDatabase ? '' : ` (${DATA_DIR})`}\n`);
   });
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE' && port < STARTING_PORT + MAX_PORT_SCAN) {
       console.log(`  Port ${port} is busy, trying ${port + 1}...`);
       startServer(port + 1);
     } else if (err.code === 'EADDRINUSE') {
-      // We've exhausted the scan range. Tell the OS to pick anything free — at
-      // this point the user has 50+ apps fighting for the 47371-47421 range,
-      // which we treat as "do whatever works" rather than failing to start.
       console.warn(`  Scanned ${MAX_PORT_SCAN} ports from ${STARTING_PORT} — letting OS assign a free one.`);
       startServer(0);
     } else {
       console.error(`  Failed to start server: ${err.message}`);
-      // Persist the failure so the user has a breadcrumb when the silent
-      // launcher exits without any visible window.
       logFatal(err, 'startup');
       process.exit(1);
     }
@@ -2743,13 +2657,22 @@ function startServer(port) {
 // (clean kill) get a 3-second window to flush.
 function gracefulShutdown(signal) {
   console.log(`\n  Received ${signal}, closing connections...`);
-  if (!activeServer) { process.exit(0); return; }
+  if (!activeServer) {
+    process.exit(0);
+    return;
+  }
   const force = setTimeout(() => {
     console.warn('  Force-exiting after 3s grace period');
     process.exit(1);
   }, 3000);
   force.unref();
-  activeServer.close(() => {
+  activeServer.close(async () => {
+    try {
+      await flushStore();
+      await disconnectDb();
+    } catch {
+      /* ignore */
+    }
     clearTimeout(force);
     console.log('  Server closed cleanly.');
     process.exit(0);
@@ -2991,13 +2914,22 @@ app.post('/api/recurring/:id/generate', (req, res) => {
   }
 });
 
-startServer(STARTING_PORT);
-// Fire once after a short delay so the listener is up first; then once a day
-// for users whose server stays up >24h.
-// v1.10.6 — audit L19: async caller. Uncaught rejections logged via
-// the top-level unhandledRejection handler installed above.
-setTimeout(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 3000);
-// Hourly: a template only fires once its nextDate has come, so checking more
-// often never makes extra invoices - it just stops a template due today from
-// waiting until the same time tomorrow on a PC that stays on.
-setInterval(() => { processDueRecurring().catch(err => logFatal(err, 'recurring')); }, 60 * 60 * 1000);
+async function boot() {
+  if (config.useDatabase) {
+    console.log('  Loading records from DATABASE_URL…');
+    await warmStore();
+  }
+  startServer(STARTING_PORT);
+  setTimeout(() => {
+    processDueRecurring().catch((err) => logFatal(err, 'recurring'));
+  }, 3000);
+  setInterval(() => {
+    processDueRecurring().catch((err) => logFatal(err, 'recurring'));
+  }, 60 * 60 * 1000);
+}
+
+boot().catch((err) => {
+  console.error('  Failed to boot:', err);
+  logFatal(err, 'boot');
+  process.exit(1);
+});
