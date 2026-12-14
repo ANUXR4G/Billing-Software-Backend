@@ -46,7 +46,27 @@ const PORT =
   readPersistedPort() ||
   DEFAULT_PORT;
 
-const DATABASE_URL = (process.env.DATABASE_URL || '').trim();
+function normalizeDatabaseUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    // Serverless (Vercel) needs short timeouts + pgbouncer-friendly flags.
+    if (!u.searchParams.has('connect_timeout')) u.searchParams.set('connect_timeout', '5');
+    if (!u.searchParams.has('pool_timeout')) u.searchParams.set('pool_timeout', '5');
+    if (u.hostname.includes('pooler.supabase.com')) {
+      if (!u.searchParams.has('pgbouncer')) u.searchParams.set('pgbouncer', 'true');
+      // Transaction pooler port is required for many concurrent serverless invokes.
+      if (u.port === '5432') u.port = '6543';
+    }
+    if (!u.searchParams.has('sslmode')) u.searchParams.set('sslmode', 'require');
+    return u.toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+const DATABASE_URL = normalizeDatabaseUrl(process.env.DATABASE_URL || '');
 const useDatabase = Boolean(DATABASE_URL);
 
 export const config = {

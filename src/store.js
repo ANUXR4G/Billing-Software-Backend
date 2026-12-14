@@ -197,11 +197,21 @@ export async function flushStore() {
   await Promise.all(batch);
 }
 
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    }),
+  ]);
+}
+
 /** Load all collections into memory so sync handlers keep working. */
 export async function warmStore() {
   if (!config.useDatabase) return;
   const prisma = await getPrismaAsync();
-  const rows = await prisma.record.findMany();
+  await withTimeout(prisma.$connect(), 5000, 'Database connect');
+  const rows = await withTimeout(prisma.record.findMany(), 8000, 'Database load');
   for (const dir of DIRS) dirCache[dir] = { at: Date.now(), value: [] };
 
   for (const row of rows) {
