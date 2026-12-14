@@ -7,8 +7,10 @@ export async function getPrismaAsync() {
   if (!config.useDatabase) return null;
   if (!prisma) {
     const { PrismaClient } = await import('@prisma/client');
+    // Prefer pooled URL on Vercel/serverless (Supabase :6543 / Neon pooler).
     prisma = new PrismaClient({
       datasources: { db: { url: config.databaseUrl } },
+      log: config.nodeEnv === 'development' ? ['error', 'warn'] : ['error'],
     });
   }
   return prisma;

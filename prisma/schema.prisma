@@ -1,6 +1,6 @@
 generator client {
   provider      = "prisma-client-js"
-  // native = local Mac/Linux; rhel = Vercel Node serverless
+  // native = local Mac/Linux; rhel = Vercel Node serverless (Amazon Linux)
   binaryTargets = ["native", "rhel-openssl-3.0.x"]
 }
 

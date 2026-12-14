@@ -19,12 +19,14 @@ function parseOrigins(raw) {
 const isVercel = Boolean(process.env.VERCEL);
 const DEFAULT_PORT = 47371;
 const dataDirEnv = process.env.DATA_DIR;
+// On Vercel the deployed root IS the backend package (no monorepo parent).
+const effectiveRepoRoot = isVercel ? BACKEND_ROOT : REPO_ROOT;
 // Vercel has an ephemeral FS — keep any leftover file writes under /tmp.
 const DATA_DIR = dataDirEnv
   ? path.resolve(BACKEND_ROOT, dataDirEnv)
   : isVercel
     ? path.join('/tmp', 'billing-data')
-    : path.join(REPO_ROOT, 'data');
+    : path.join(effectiveRepoRoot, 'data');
 
 const PORT_FILE = path.join(DATA_DIR, 'port.txt');
 
@@ -57,7 +59,7 @@ export const config = {
   portFile: PORT_FILE,
   dataDir: DATA_DIR,
   backendRoot: BACKEND_ROOT,
-  repoRoot: REPO_ROOT,
+  repoRoot: effectiveRepoRoot,
   corsOrigins: parseOrigins(process.env.CORS_ORIGINS),
   databaseUrl: DATABASE_URL,
   useDatabase,
