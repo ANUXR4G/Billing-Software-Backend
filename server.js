@@ -32,19 +32,25 @@ ensureDataDirs();
 
 const app = express();
 
-// Flush Postgres write-through queue after each response when DATABASE_URL is set.
-app.use((req, res, next) => {
-  if (!config.useDatabase) return next();
-  const end = res.end.bind(res);
-  res.end = (chunk, encoding, cb) => {
-    flushStore()
-      .catch((err) => console.error('[store] flush failed', err))
-      .finally(() => end(chunk, encoding, cb));
-  };
-  next();
-});
+/** Warm Postgres cache once per cold start (Vercel serverless + local). */
+let readyPromise = null;
+export async function ensureReady() {
+  if (!config.useDatabase) {
+    if (config.isVercel) {
+      throw new Error('DATABASE_URL is required on Vercel (JSON file storage is not available).');
+    }
+    return;
+  }
+  if (!readyPromise) {
+    readyPromise = warmStore().catch((err) => {
+      readyPromise = null;
+      throw err;
+    });
+  }
+  await readyPromise;
+}
 
-// CORS: localhost always; plus CORS_ORIGINS from .env for deployed frontends.
+// CORS first so failed boots still return usable CORS headers to the browser.
 app.use((req, res, next) => {
   const origin = req.headers.origin;
   const allow =
@@ -52,7 +58,8 @@ app.use((req, res, next) => {
     /^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
     /^https?:\/\/127\.0\.0\.1(:\d+)?$/i.test(origin) ||
     /^https?:\/\/\[::1\](:\d+)?$/i.test(origin) ||
-    config.corsOrigins.includes(origin);
+    config.corsOrigins.includes(origin) ||
+    /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin);
   if (!allow) {
     return res.status(403).json({ error: 'Cross-origin request refused' });
   }
@@ -63,6 +70,30 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   }
   if (req.method === 'OPTIONS') return res.status(204).end();
+  next();
+});
+
+app.use((req, res, next) => {
+  ensureReady()
+    .then(() => next())
+    .catch((err) => {
+      console.error('[boot]', err);
+      res.status(503).json({
+        error: err?.message || 'Storage unavailable',
+        code: 'storage-unavailable',
+      });
+    });
+});
+
+// Flush Postgres write-through queue after each response when DATABASE_URL is set.
+app.use((req, res, next) => {
+  if (!config.useDatabase) return next();
+  const end = res.end.bind(res);
+  res.end = (chunk, encoding, cb) => {
+    flushStore()
+      .catch((err) => console.error('[store] flush failed', err))
+      .finally(() => end(chunk, encoding, cb));
+  };
   next();
 });
 
@@ -474,7 +505,8 @@ function requireAdminAuth(req, res, next) {
   next();
 }
 
-ensureAdminCredentials();
+// Do not seed admin.json at import time — on Vercel/Postgres the store
+// is warmed in ensureReady() and first admin login seeds credentials.
 
 app.post('/api/admin/login', (req, res) => {
   const username = String(req.body?.username || '').trim();
@@ -2917,7 +2949,7 @@ app.post('/api/recurring/:id/generate', (req, res) => {
 async function boot() {
   if (config.useDatabase) {
     console.log('  Loading records from DATABASE_URL…');
-    await warmStore();
+    await ensureReady();
   }
   startServer(STARTING_PORT);
   setTimeout(() => {
@@ -2928,8 +2960,13 @@ async function boot() {
   }, 60 * 60 * 1000);
 }
 
-boot().catch((err) => {
-  console.error('  Failed to boot:', err);
-  logFatal(err, 'boot');
-  process.exit(1);
-});
+export { app };
+
+// Vercel imports this module as a serverless function — do not listen().
+if (!config.isVercel) {
+  boot().catch((err) => {
+    console.error('  Failed to boot:', err);
+    logFatal(err, 'boot');
+    process.exit(1);
+  });
+}

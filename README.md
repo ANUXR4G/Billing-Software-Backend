@@ -2,10 +2,10 @@
 
 Express API for GST billing. Storage is either:
 
-1. **JSON files** (default) under `../data` or `DATA_DIR`
-2. **Postgres** when `DATABASE_URL` is set (Prisma)
+1. **JSON files** (default locally) under `../data` or `DATA_DIR`
+2. **Postgres** when `DATABASE_URL` is set (required on Vercel)
 
-## Quick start (local JSON)
+## Quick start (local)
 
 ```bash
 cp .env.example .env
@@ -15,25 +15,33 @@ npm run dev
 
 API: `http://localhost:47371` · Health: `GET /api/health`
 
-## Postgres
+## Deploy on Vercel
 
-1. Create a Postgres database (Neon, Supabase, Railway, local).
-2. Put the connection string in `.env`:
+1. Import the **backend** GitHub repo into Vercel (root = repo root).
+2. Set environment variables:
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | Supabase/Neon pooler URL (`?sslmode=require`) |
+| `CORS_ORIGINS` | Your frontend URL, e.g. `https://….vercel.app` |
+| `NODE_ENV` | `production` |
+
+3. Deploy. Health check: `https://<backend>.vercel.app/api/health`
+4. On the **frontend** Vercel project set:
 
 ```env
-DATABASE_URL=postgresql://USER:PASSWORD@HOST:5432/billing?sslmode=require
-CORS_ORIGINS=https://your-frontend.vercel.app
-PORT=47371
-HOST=0.0.0.0
+API_ORIGIN=https://<backend>.vercel.app
+NEXT_PUBLIC_API_URL=https://<backend>.vercel.app
 ```
 
-3. Apply schema and (optionally) import existing JSON:
+Vercel has no persistent disk — JSON mode is disabled; Postgres is mandatory.
+
+## Postgres (local or first-time)
 
 ```bash
 npm install
-npm run db:generate
 npm run db:push
-npm run db:import   # copies ../data/*.json into Postgres
+npm run db:import   # optional: seed from ../data
 npm start
 ```
 
@@ -41,12 +49,7 @@ npm start
 
 | Variable | Purpose |
 |---|---|
-| `PORT` | Listen port (default `47371`) |
-| `HOST` | Bind address (default `127.0.0.1`; use `0.0.0.0` when deploying) |
-| `CORS_ORIGINS` | Extra allowed browser origins (comma-separated) |
-| `DATA_DIR` | JSON data folder when not using Postgres |
-| `DATABASE_URL` | Postgres URL — enables DB mode |
-
-## Frontend
-
-Point the Next.js app at this API with `API_ORIGIN=http://localhost:47371` (see frontend `.env.example`).
+| `PORT` / `HOST` | Local listen only (ignored on Vercel) |
+| `CORS_ORIGINS` | Allowed browser origins (comma-separated) |
+| `DATA_DIR` | JSON folder when not using Postgres |
+| `DATABASE_URL` | Postgres URL (required on Vercel) |

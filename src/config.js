@@ -16,11 +16,15 @@ function parseOrigins(raw) {
     .filter(Boolean);
 }
 
+const isVercel = Boolean(process.env.VERCEL);
 const DEFAULT_PORT = 47371;
 const dataDirEnv = process.env.DATA_DIR;
+// Vercel has an ephemeral FS — keep any leftover file writes under /tmp.
 const DATA_DIR = dataDirEnv
   ? path.resolve(BACKEND_ROOT, dataDirEnv)
-  : path.join(REPO_ROOT, 'data');
+  : isVercel
+    ? path.join('/tmp', 'billing-data')
+    : path.join(REPO_ROOT, 'data');
 
 const PORT_FILE = path.join(DATA_DIR, 'port.txt');
 
@@ -45,8 +49,9 @@ const useDatabase = Boolean(DATABASE_URL);
 
 export const config = {
   nodeEnv: process.env.NODE_ENV || 'development',
+  isVercel,
   // Local default stays loopback; set HOST=0.0.0.0 when deploying.
-  host: process.env.HOST || '127.0.0.1',
+  host: process.env.HOST || (isVercel ? '0.0.0.0' : '127.0.0.1'),
   port: PORT,
   defaultPort: DEFAULT_PORT,
   portFile: PORT_FILE,
