@@ -7,9 +7,14 @@
       "maxDuration": 60,
       "memory": 1024,
       "includeFiles": "prisma/**"
+    },
+    "api/ping.js": {
+      "maxDuration": 10,
+      "memory": 256
     }
   },
   "rewrites": [
+    { "source": "/ping", "destination": "/api/ping" },
     { "source": "/(.*)", "destination": "/api/index" }
   ]
 }
